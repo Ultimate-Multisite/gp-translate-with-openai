@@ -47,6 +47,17 @@ class Automation {
 	const HUMAN_SYNC_BATCH_SIZE = 1;
 
 	/**
+	 * Option storing the offset the next scheduled human sync should resume from.
+	 *
+	 * A full pass over thousands of sets takes longer than the daily schedule, so
+	 * a fresh daily start resumes here instead of restarting at offset 0 and
+	 * stacking a second overlapping chain on top of the running one.
+	 *
+	 * @var string
+	 */
+	const OPTION_HUMAN_SYNC_CURSOR = 'gpoai_human_sync_cursor';
+
+	/**
 	 * Number of locales to process per scheduled glossary sync action.
 	 *
 	 * Glossary imports can require network downloads and parsing for each locale.
@@ -185,19 +196,44 @@ class Automation {
 	/**
 	 * Run the scheduled human translation sync.
 	 *
-	 * Called by Action Scheduler daily. Syncs human translations from
-	 * wordpress.org for all existing GlotPress projects.
+	 * Called by Action Scheduler daily (offset 0, the recurring action) and by
+	 * its own continuation steps (positive offset). Syncs human translations
+	 * from wordpress.org for all existing GlotPress projects.
+	 *
+	 * One pass over thousands of sets takes longer than a day at one set per
+	 * step, so a daily start must not begin another chain while one is still
+	 * running, and must resume from the stored cursor instead of offset 0.
+	 *
+	 * @param int $offset Number of eligible sets to skip. Zero means a daily start.
 	 *
 	 * @return void
 	 */
 	public static function run_scheduled_human_sync( int $offset = 0 ): void {
-		$stats = self::sync_human_translations( null, $offset, self::HUMAN_SYNC_BATCH_SIZE );
+		if ( 0 === $offset ) {
+			if ( self::has_active_human_sync_chain() ) {
+				return;
+			}
 
-		if ( $stats['has_more'] && function_exists( 'as_schedule_single_action' ) && function_exists( 'as_next_scheduled_action' ) ) {
-			$next_args = array( $stats['next_offset'] );
+			$offset = max( 0, (int) get_option( self::OPTION_HUMAN_SYNC_CURSOR, 0 ) );
+		}
 
-			if ( false === as_next_scheduled_action( self::HOOK_SYNC_HUMAN, $next_args, self::GROUP_NAME ) ) {
-				as_schedule_single_action( time() + MINUTE_IN_SECONDS, self::HOOK_SYNC_HUMAN, $next_args, self::GROUP_NAME );
+		$stats = static::sync_human_translations( null, $offset, self::get_human_sync_batch_size() );
+
+		if ( ! $stats['has_more'] ) {
+			// Full pass complete: the next daily start begins a new pass at offset 0.
+			delete_option( self::OPTION_HUMAN_SYNC_CURSOR );
+		} else {
+			update_option( self::OPTION_HUMAN_SYNC_CURSOR, (int) $stats['next_offset'], false );
+
+			if ( function_exists( 'as_schedule_single_action' ) && function_exists( 'as_next_scheduled_action' ) ) {
+				$next_args = array( $stats['next_offset'] );
+
+				if ( false === as_next_scheduled_action( self::HOOK_SYNC_HUMAN, $next_args, self::GROUP_NAME ) ) {
+					as_schedule_single_action( time() + MINUTE_IN_SECONDS, self::HOOK_SYNC_HUMAN, $next_args, self::GROUP_NAME );
+				}
+
+				// Retire continuation steps left behind by overlapping chains.
+				self::cancel_stale_human_sync_steps( $next_args );
 			}
 		}
 
@@ -211,6 +247,94 @@ class Automation {
 				$stats['imported'],
 				$stats['has_more'] ? 'yes' : 'no'
 			) );
+		}
+	}
+
+	/**
+	 * Number of translation sets to process per scheduled human sync step.
+	 *
+	 * @return int At least one.
+	 */
+	protected static function get_human_sync_batch_size(): int {
+		/**
+		 * Filters how many translation sets one scheduled human sync step processes.
+		 *
+		 * @param int $batch_size Default batch size.
+		 */
+		return max( 1, (int) apply_filters( 'gpoai_human_sync_batch_size', self::HUMAN_SYNC_BATCH_SIZE ) );
+	}
+
+	/**
+	 * Get the pending and running continuation steps of human sync chains.
+	 *
+	 * The daily recurring action has empty arguments and is excluded; every
+	 * continuation step carries its offset as its only argument.
+	 *
+	 * @param string[] $statuses Action Scheduler statuses to inspect.
+	 *
+	 * @return array<int, array<int, mixed>> Action arguments keyed by action ID.
+	 */
+	protected static function get_human_sync_chain_steps( array $statuses ): array {
+		$steps = array();
+
+		if ( ! function_exists( 'as_get_scheduled_actions' ) ) {
+			return $steps;
+		}
+
+		foreach ( $statuses as $status ) {
+			$actions = as_get_scheduled_actions(
+				array(
+					'hook'     => self::HOOK_SYNC_HUMAN,
+					'group'    => self::GROUP_NAME,
+					'status'   => $status,
+					'per_page' => 50,
+				)
+			);
+
+			foreach ( $actions as $action_id => $action ) {
+				$args = $action->get_args();
+
+				if ( ! empty( $args ) ) {
+					$steps[ (int) $action_id ] = $args;
+				}
+			}
+		}
+
+		return $steps;
+	}
+
+	/**
+	 * Whether a human sync continuation chain is already pending or running.
+	 *
+	 * @return bool
+	 */
+	protected static function has_active_human_sync_chain(): bool {
+		return array() !== self::get_human_sync_chain_steps( array( 'pending', 'in-progress' ) );
+	}
+
+	/**
+	 * Cancel pending continuation steps that belong to other chains.
+	 *
+	 * Overlapping chains created before the single-flight guard existed keep
+	 * advancing in parallel. Each running chain retires the other chains' pending
+	 * steps; if two chains retire each other the next daily start resumes from
+	 * the stored cursor, so the sync cannot be lost.
+	 *
+	 * @param array<int, mixed> $keep_args Arguments of the step to keep.
+	 *
+	 * @return void
+	 */
+	protected static function cancel_stale_human_sync_steps( array $keep_args ): void {
+		if ( ! function_exists( 'as_unschedule_action' ) ) {
+			return;
+		}
+
+		$keep_offsets = array_map( 'intval', $keep_args );
+
+		foreach ( self::get_human_sync_chain_steps( array( 'pending' ) ) as $args ) {
+			if ( array_map( 'intval', $args ) !== $keep_offsets ) {
+				as_unschedule_action( self::HOOK_SYNC_HUMAN, $args, self::GROUP_NAME );
+			}
 		}
 	}
 
