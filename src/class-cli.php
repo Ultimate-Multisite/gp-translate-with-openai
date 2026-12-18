@@ -1152,4 +1152,184 @@ class CLI {
 	protected function restore_config(): void {
 		Config::clear_overrides();
 	}
+
+	/**
+	 * Apply the automatic approval policy to translations waiting for review.
+	 *
+	 * Machine translations (user_id 0) that keep every placeholder, HTML tag
+	 * and URL and only raise soft GlotPress warnings are approved. Edge
+	 * whitespace is matched to the original first. A machine translation is
+	 * rejected when the string already has a current translation, or (with
+	 * --reject-invalid) when it fails the structural checks, so the
+	 * automation can translate it again.
+	 *
+	 * ## OPTIONS
+	 *
+	 * [--project=<path>]
+	 * : Only projects whose path starts with this value, e.g. "ultimatemultisite/".
+	 *
+	 * [--include-human]
+	 * : Also approve waiting translations submitted by users (never rejects them).
+	 *
+	 * [--reject-invalid]
+	 * : Reject machine translations that fail the structural checks so they are retranslated.
+	 *
+	 * [--dry-run]
+	 * : Report what would change without saving.
+	 *
+	 * ## EXAMPLES
+	 *
+	 *     $ wp gpoai approve_waiting --project=ultimatemultisite/ --dry-run
+	 *     $ wp gpoai approve_waiting --project=ultimatemultisite/ --include-human --reject-invalid
+	 *
+	 * @when after_wp_load
+	 *
+	 * @param array $args       Positional arguments.
+	 * @param array $assoc_args Associative arguments.
+	 *
+	 * @return void
+	 */
+	public function approve_waiting( $args, $assoc_args ): void {
+		global $wpdb;
+
+		$prefix         = (string) Utils\get_flag_value( $assoc_args, 'project', '' );
+		$include_human  = (bool) Utils\get_flag_value( $assoc_args, 'include-human', false );
+		$reject_invalid = (bool) Utils\get_flag_value( $assoc_args, 'reject-invalid', false );
+		$dry_run        = (bool) Utils\get_flag_value( $assoc_args, 'dry-run', false );
+
+		$where = '';
+		$vars  = array();
+		if ( '' !== $prefix ) {
+			$where  = ' AND p.path LIKE %s';
+			$vars[] = $wpdb->esc_like( $prefix ) . '%';
+		}
+
+		$sql = "SELECT t.id FROM {$wpdb->gp_translations} t
+			INNER JOIN {$wpdb->gp_translation_sets} ts ON ts.id = t.translation_set_id
+			INNER JOIN {$wpdb->gp_projects} p ON p.id = ts.project_id
+			INNER JOIN {$wpdb->gp_originals} o ON o.id = t.original_id
+			WHERE t.status = 'waiting' AND o.status = '+active' AND p.active = 1{$where}
+			ORDER BY t.id";
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared
+		$ids = $wpdb->get_col( $vars ? $wpdb->prepare( $sql, $vars ) : $sql );
+
+		// This is an operator command; approval permission is implied.
+		$allow = static function () {
+			return true;
+		};
+		add_filter( 'gp_pre_can_set_translation_status', $allow );
+
+		$counts  = array(
+			'approved'           => 0,
+			'rejected_duplicate' => 0,
+			'rejected_invalid'   => 0,
+			'kept_waiting'       => 0,
+			'skipped_human'      => 0,
+		);
+		$sets     = array();
+		$locales  = array();
+		$approved = array();
+
+		foreach ( $ids as $id ) {
+			$translation = GP::$translation->get( (int) $id );
+			if ( ! $translation || 'waiting' !== $translation->status ) {
+				continue; // Already retired by an earlier approval of the same string.
+			}
+
+			// Imported human rows (wporg/mixed provenance) are stored with user_id 0 too.
+			$source = gp_get_meta( 'translation', (int) $translation->id, 'gratis_ai_ts_source' );
+			$is_ai  = 0 === (int) $translation->user_id && ! in_array( $source, array( 'wporg', 'mixed' ), true );
+			if ( ! $is_ai && ! $include_human ) {
+				$counts['skipped_human']++;
+				continue;
+			}
+
+			$key = $translation->translation_set_id . ':' . $translation->original_id;
+			if ( isset( $approved[ $key ] ) ) {
+				$current = true; // Approved earlier in this run (dry-run does not save it).
+			} else {
+				$current = GP::$translation->find_one(
+					array(
+						'original_id'        => $translation->original_id,
+						'translation_set_id' => $translation->translation_set_id,
+						'status'             => 'current',
+					)
+				);
+			}
+			if ( $current ) {
+				if ( $is_ai ) {
+					$counts['rejected_duplicate']++;
+					if ( ! $dry_run ) {
+						$translation->set_status( 'rejected' );
+					}
+				} else {
+					$counts['kept_waiting']++;
+				}
+				continue;
+			}
+
+			$original = GP::$original->get( $translation->original_id );
+			if ( ! isset( $sets[ $translation->translation_set_id ] ) ) {
+				$sets[ $translation->translation_set_id ] = GP::$translation_set->get( $translation->translation_set_id );
+			}
+			$set = $sets[ $translation->translation_set_id ];
+			if ( ! $original || ! $set ) {
+				continue;
+			}
+			if ( ! isset( $locales[ $set->locale ] ) ) {
+				$locales[ $set->locale ] = \GP_Locales::by_slug( $set->locale );
+			}
+			$locale   = $locales[ $set->locale ];
+			$nplurals = $original->plural && $locale ? (int) $locale->nplurals : 1;
+
+			$forms   = array();
+			$changes = array();
+			for ( $i = 0; $i < $nplurals; $i++ ) {
+				$field = 'translation_' . $i;
+				$form  = (string) $translation->$field;
+				$fixed = Automation::match_edge_whitespace( 0 === $i ? $original->singular : (string) $original->plural, $form );
+				if ( $fixed !== $form ) {
+					$changes[ $field ] = $fixed;
+				}
+				$forms[] = $fixed;
+			}
+
+			$warnings = GP::$translation_warnings->check( $original->singular, $original->plural ? $original->plural : null, $forms, $locale );
+			$status   = Automation::resolve_status( $original->singular, $original->plural ? $original->plural : null, $forms, $warnings );
+
+			if ( 'current' === $status ) {
+				$counts['approved']++;
+				$approved[ $key ] = true;
+				if ( ! $dry_run ) {
+					$changes['warnings'] = $warnings ? $warnings : null;
+					$translation->save( $changes );
+					$translation->set_status( 'current' );
+				}
+				continue;
+			}
+
+			if ( $is_ai && $reject_invalid ) {
+				$counts['rejected_invalid']++;
+				if ( ! $dry_run ) {
+					$translation->set_status( 'rejected' );
+				}
+				continue;
+			}
+
+			$counts['kept_waiting']++;
+		}
+
+		remove_filter( 'gp_pre_can_set_translation_status', $allow );
+
+		foreach ( array_keys( $sets ) as $set_id ) {
+			gp_clean_translation_set_cache( (int) $set_id );
+		}
+
+		$summary = array();
+		foreach ( $counts as $key => $value ) {
+			$summary[] = $key . '=' . $value;
+		}
+		WP_CLI::success( sprintf( '%s%d waiting translations checked: %s', $dry_run ? '[dry-run] ' : '', count( $ids ), implode( ', ', $summary ) ) );
+	}
 }
