@@ -1226,6 +1226,7 @@ class CLI {
 			'rejected_invalid'   => 0,
 			'kept_waiting'       => 0,
 			'skipped_human'      => 0,
+			'retired'            => 0,
 		);
 		$sets     = array();
 		$locales  = array();
@@ -1233,8 +1234,18 @@ class CLI {
 
 		foreach ( $ids as $id ) {
 			$translation = GP::$translation->get( (int) $id );
-			if ( ! $translation || 'waiting' !== $translation->status ) {
-				continue; // Already retired by an earlier approval of the same string.
+			if ( ! $translation ) {
+				continue;
+			}
+
+			// Approving a string retires its other waiting rows as 'old'
+			// (GP_Translation::set_as_current()); dry-run simulates that.
+			$key = $translation->translation_set_id . ':' . $translation->original_id;
+			if ( 'waiting' !== $translation->status || isset( $approved[ $key ] ) ) {
+				if ( isset( $approved[ $key ] ) ) {
+					$counts['retired']++;
+				}
+				continue;
 			}
 
 			// Imported human rows (wporg/mixed provenance) are stored with user_id 0 too.
@@ -1245,18 +1256,13 @@ class CLI {
 				continue;
 			}
 
-			$key = $translation->translation_set_id . ':' . $translation->original_id;
-			if ( isset( $approved[ $key ] ) ) {
-				$current = true; // Approved earlier in this run (dry-run does not save it).
-			} else {
-				$current = GP::$translation->find_one(
-					array(
-						'original_id'        => $translation->original_id,
-						'translation_set_id' => $translation->translation_set_id,
-						'status'             => 'current',
-					)
-				);
-			}
+			$current = GP::$translation->find_one(
+				array(
+					'original_id'        => $translation->original_id,
+					'translation_set_id' => $translation->translation_set_id,
+					'status'             => 'current',
+				)
+			);
 			if ( $current ) {
 				if ( $is_ai ) {
 					$counts['rejected_duplicate']++;
