@@ -515,16 +515,9 @@ class Automation {
 						continue;
 					}
 
-					// Check for warnings.
-					$warnings = GP::$translation_warnings->check( $original->singular, null, array( $translation ), $locale_obj );
-
-					// Run safety checks to determine status.
-					$status = self::validate_translation( $original->singular, $translation );
-
-					// If GlotPress detected warnings, downgrade to waiting.
-					if ( 'current' === $status && ! empty( $warnings ) ) {
-						$status = 'waiting';
-					}
+					$translation = self::match_edge_whitespace( $original->singular, $translation );
+					$warnings    = GP::$translation_warnings->check( $original->singular, null, array( $translation ), $locale_obj );
+					$status      = self::resolve_status( $original->singular, null, array( $translation ), $warnings );
 
 					GP::$translation->create(
 						array(
@@ -569,7 +562,8 @@ class Automation {
 				$field = 'translation_' . $i;
 				$data[ $field ] = $human[ $field ] ?? ( $result[ $i ] ?? '' );
 				if ( ! isset( $human[ $field ] ) ) {
-					$ai[] = $i;
+					$ai[]           = $i;
+					$data[ $field ] = self::match_edge_whitespace( 0 === $i ? $original->singular : $original->plural, (string) $data[ $field ] );
 				}
 			}
 			if ( ! Human_Translations::complete( $data, (int) $nplurals ) ) {
@@ -582,7 +576,7 @@ class Automation {
 			}
 			$warnings         = GP::$translation_warnings->check( $original->singular, $original->plural, $translation_array, $locale_obj );
 			$data['warnings'] = $warnings;
-			$data['status'] = empty( $warnings ) ? 'current' : 'waiting';
+			$data['status']   = self::resolve_status( $original->singular, $original->plural, $translation_array, $warnings );
 			$current = GP::$translation->find_one( array( 'original_id' => $original->id, 'translation_set_id' => $translation_set_id, 'status' => 'current' ) );
 			if ( $current && Human_Translations::complete( Human_Translations::fields( $current ), (int) $nplurals ) ) {
 				continue;
@@ -604,6 +598,97 @@ class Automation {
 				$current->save( array( 'status' => 'current' ) );
 			}
 		}
+	}
+
+	/**
+	 * GlotPress warning keys that do not block automatic approval.
+	 *
+	 * These are stylistic: scripts without letter case (e.g. Georgian) always
+	 * trigger missing_uppercase_beginning, and length differs naturally between
+	 * languages. Structural warnings (placeholders, tags, URLs, newlines) still
+	 * keep a translation waiting for review.
+	 *
+	 * @return string[]
+	 */
+	public static function soft_warning_keys(): array {
+		/**
+		 * Filters the GlotPress warning keys that still allow auto-approval.
+		 *
+		 * @param string[] $keys Warning keys.
+		 */
+		return (array) apply_filters(
+			'gpoai_auto_approve_soft_warnings',
+			array( 'missing_uppercase_beginning', 'length' )
+		);
+	}
+
+	/**
+	 * Decide the status for a machine translation.
+	 *
+	 * A translation is approved ('current') when every form keeps the
+	 * original's placeholders, HTML tags and URLs, and GlotPress raised only
+	 * soft warnings. Anything else waits for review.
+	 *
+	 * @param string      $singular     Original singular.
+	 * @param string|null $plural       Original plural, or null.
+	 * @param string[]    $translations Translation forms.
+	 * @param mixed       $warnings     GlotPress warnings keyed by form index.
+	 *
+	 * @return string 'current' or 'waiting'.
+	 */
+	public static function resolve_status( string $singular, ?string $plural, array $translations, $warnings ): string {
+		foreach ( array_values( $translations ) as $index => $form ) {
+			$form = (string) $form;
+			if ( '' === $form ) {
+				return 'waiting';
+			}
+
+			// Locales with one plural form use the plural original's wording.
+			$valid = 'current' === self::validate_translation( 0 === $index ? $singular : (string) $plural, $form );
+			if ( ! $valid && null !== $plural ) {
+				$valid = 'current' === self::validate_translation( 0 === $index ? (string) $plural : $singular, $form );
+			}
+			if ( ! $valid ) {
+				return 'waiting';
+			}
+		}
+
+		if ( empty( $warnings ) || ! is_array( $warnings ) ) {
+			return 'current';
+		}
+
+		$soft = self::soft_warning_keys();
+		foreach ( $warnings as $form_warnings ) {
+			foreach ( array_keys( (array) $form_warnings ) as $key ) {
+				if ( ! in_array( $key, $soft, true ) ) {
+					return 'waiting';
+				}
+			}
+		}
+
+		return 'current';
+	}
+
+	/**
+	 * Give the translation the same leading/trailing whitespace as the original.
+	 *
+	 * Models often trim strings; GlotPress then flags unexpected_start_end_space
+	 * and concatenated UI text loses its spacing.
+	 *
+	 * @param string $original    Original string.
+	 * @param string $translation Translation.
+	 *
+	 * @return string
+	 */
+	public static function match_edge_whitespace( string $original, string $translation ): string {
+		if ( '' === trim( $translation ) ) {
+			return $translation;
+		}
+
+		preg_match( '/^\s*/u', $original, $lead );
+		preg_match( '/\s*$/u', $original, $trail );
+
+		return ( $lead[0] ?? '' ) . trim( $translation ) . ( $trail[0] ?? '' );
 	}
 
 	/**
