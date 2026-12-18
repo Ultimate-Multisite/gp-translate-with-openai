@@ -1227,8 +1227,9 @@ class CLI {
 			'kept_waiting'       => 0,
 			'skipped_human'      => 0,
 		);
-		$sets    = array();
-		$locales = array();
+		$sets     = array();
+		$locales  = array();
+		$approved = array();
 
 		foreach ( $ids as $id ) {
 			$translation = GP::$translation->get( (int) $id );
@@ -1236,19 +1237,26 @@ class CLI {
 				continue; // Already retired by an earlier approval of the same string.
 			}
 
-			$is_ai = 0 === (int) $translation->user_id;
+			// Imported human rows (wporg/mixed provenance) are stored with user_id 0 too.
+			$source = gp_get_meta( 'translation', (int) $translation->id, 'gratis_ai_ts_source' );
+			$is_ai  = 0 === (int) $translation->user_id && ! in_array( $source, array( 'wporg', 'mixed' ), true );
 			if ( ! $is_ai && ! $include_human ) {
 				$counts['skipped_human']++;
 				continue;
 			}
 
-			$current = GP::$translation->find_one(
-				array(
-					'original_id'        => $translation->original_id,
-					'translation_set_id' => $translation->translation_set_id,
-					'status'             => 'current',
-				)
-			);
+			$key = $translation->translation_set_id . ':' . $translation->original_id;
+			if ( isset( $approved[ $key ] ) ) {
+				$current = true; // Approved earlier in this run (dry-run does not save it).
+			} else {
+				$current = GP::$translation->find_one(
+					array(
+						'original_id'        => $translation->original_id,
+						'translation_set_id' => $translation->translation_set_id,
+						'status'             => 'current',
+					)
+				);
+			}
 			if ( $current ) {
 				if ( $is_ai ) {
 					$counts['rejected_duplicate']++;
@@ -1292,6 +1300,7 @@ class CLI {
 
 			if ( 'current' === $status ) {
 				$counts['approved']++;
+				$approved[ $key ] = true;
 				if ( ! $dry_run ) {
 					$changes['warnings'] = $warnings ? $warnings : null;
 					$translation->save( $changes );

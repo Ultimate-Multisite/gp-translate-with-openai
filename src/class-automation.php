@@ -639,7 +639,7 @@ class Automation {
 	public static function resolve_status( string $singular, ?string $plural, array $translations, $warnings ): string {
 		foreach ( array_values( $translations ) as $index => $form ) {
 			$form = (string) $form;
-			if ( '' === $form ) {
+			if ( '' === trim( $form ) ) {
 				return 'waiting';
 			}
 
